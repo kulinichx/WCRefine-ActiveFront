@@ -1428,6 +1428,113 @@ static void OutgoingSwitchDuringWrite(Fixture *f) {
     CHECK(![f.store markHomeConversationOpened:@"alice" context:a]);
 }
 
+static void ConfirmedSendKeepsAfterReadAndRestart(Fixture *f) {
+    WCRAFAccountContext *c = [f.store currentContext];
+    CHECK([f.store noteOutgoingMessage:@"alice" context:c lastMessageTime:f.now]);
+    CHECK([f.store hasPendingOutgoingMessage:@"alice" context:c]);
+    CHECK([f.store confirmOutgoingMessage:@"alice" context:c lastMessageTime:f.now]);
+    CHECK([f.store isHeld:@"alice" context:c]);
+    CHECK(![f.store hasPendingOutgoingMessage:@"alice" context:c]);
+    CHECK(![f.store hasTrackedMessageActivity:@"alice" context:c]);
+    CHECK(![f.store markHomeConversationOpened:@"alice" context:c]);
+    CHECK(!Observe(f, @"alice", c, f.now, 0, YES, YES));
+    f.store = [f newStore];
+    CHECK([f.store isHeld:@"alice" context:[f.store currentContext]]);
+}
+
+static void ConfirmedSendPreservesExpiryAndRenewsActivity(Fixture *f) {
+    WCRAFAccountContext *c = [f keep:@"alice"];
+    CHECK([f.store setExpiryDays:1 username:@"alice" context:c]);
+    NSTimeInterval first = f.now;
+    f.now += Day;
+    CHECK([f.store confirmOutgoingMessage:@"alice" context:c lastMessageTime:f.now]);
+    CHECK([f.store expiryDaysForUsername:@"alice" context:c] == 1);
+    CHECK(![f.store isExpired:@"alice" context:c lastMessageTime:first]);
+    f.now += Day;
+    CHECK([f.store isExpired:@"alice" context:c lastMessageTime:first]);
+}
+
+static void ConfirmedDuplicateDoesNotRenewOrWrite(Fixture *f) {
+    WCRAFAccountContext *c = [f.store currentContext];
+    NSTimeInterval sent = f.now;
+    CHECK([f.store confirmOutgoingMessage:@"alice" context:c lastMessageTime:sent]);
+    NSUInteger writes = f.defaults.writeCount;
+    f.now += Day;
+    for (NSUInteger i = 0; i < 100; i++) {
+        CHECK([f.store confirmOutgoingMessage:@"alice" context:c lastMessageTime:sent]);
+    }
+    CHECK(f.defaults.writeCount == writes);
+    NSDictionary *record = [f.defaults objectForKey:[Prefix stringByAppendingString:f.account]];
+    CHECK([record[@"since"][@"alice"] doubleValue] == sent);
+}
+
+static void ConfirmedSendAllowsNewIntentAfterReturn(Fixture *f) {
+    WCRAFAccountContext *c = [f.store currentContext];
+    CHECK([f.store confirmOutgoingMessage:@"alice" context:c lastMessageTime:f.now]);
+    CHECK([f.store setHeld:NO username:@"alice" context:c]);
+    CHECK(![f.store isHeld:@"alice" context:c]);
+    // The runtime ledger proves this is a new send, even within the same second.
+    CHECK([f.store confirmOutgoingMessage:@"alice" context:c lastMessageTime:f.now]);
+    CHECK([f.store isHeld:@"alice" context:c]);
+}
+
+static void ConfirmedSendRejectsInvalidAndOldAccount(Fixture *f) {
+    WCRAFAccountContext *c = [f.store currentContext];
+    for (NSNumber *time in @[@0, @(-1), @(NAN), @(INFINITY), @(f.now + 1)]) {
+        CHECK(![f.store confirmOutgoingMessage:@"alice" context:c lastMessageTime:time.doubleValue]);
+    }
+    CHECK(![f.store confirmOutgoingMessage:@"" context:c lastMessageTime:f.now]);
+    CHECK([f.store noteOutgoingMessage:@"alice" context:c lastMessageTime:f.now]);
+    f.account = @"account-B";
+    CHECK(![f.store confirmOutgoingMessage:@"alice" context:c lastMessageTime:f.now]);
+    CHECK(![f.store isHeld:@"alice" context:[f.store currentContext]]);
+}
+
+static void NewerReadBeforeReceiptDoesNotCancelKeep(Fixture *f) {
+    WCRAFAccountContext *c = [f.store currentContext];
+    NSTimeInterval sent = f.now;
+    CHECK([f.store noteOutgoingMessage:@"alice" context:c lastMessageTime:sent]);
+    f.now++;
+    CHECK(Observe(f, @"alice", c, f.now, 1, YES, YES));
+    CHECK([f.store markHomeConversationOpened:@"alice" context:c]);
+    CHECK(Observe(f, @"alice", c, f.now, 0, YES, YES));
+    CHECK([f.store confirmOutgoingMessage:@"alice" context:c lastMessageTime:sent]);
+    CHECK([f.store isHeld:@"alice" context:c]);
+}
+
+static void ConfirmedSendWriteFailureDoesNotKeep(Fixture *f) {
+    WCRAFAccountContext *c = [f.store currentContext];
+    CHECK([f.store noteOutgoingMessage:@"alice" context:c lastMessageTime:f.now]);
+    NSDictionary *before = [f.defaults persistentDomainForName:f.suite];
+    f.defaults.failWrite = YES;
+    CHECK(![f.store confirmOutgoingMessage:@"alice" context:c lastMessageTime:f.now]);
+    f.defaults.failWrite = NO;
+    CHECK([[f.defaults persistentDomainForName:f.suite] isEqual:before]);
+    f.store = [f newStore];
+    c = [f.store currentContext];
+    CHECK(![f.store isHeld:@"alice" context:c]);
+    CHECK([f.store hasPendingOutgoingMessage:@"alice" context:c]);
+}
+
+static void ConfirmedSendSwitchDuringSaveDoesNotLeak(Fixture *f) {
+    WCRAFAccountContext *c = [f.store currentContext];
+    __weak Fixture *weak = f;
+    f.defaults.afterWrite = ^{ weak.account = @"account-B"; [weak.store currentContext]; };
+    CHECK(![f.store confirmOutgoingMessage:@"alice" context:c lastMessageTime:f.now]);
+    CHECK(![f.store isHeld:@"alice" context:[f.store currentContext]]);
+}
+
+static void PendingAttemptDoesNotCreatePermanentHold(Fixture *f) {
+    WCRAFAccountContext *c = [f.store currentContext];
+    CHECK([f.store noteOutgoingMessage:@"alice" context:c lastMessageTime:f.now]);
+    CHECK(![f.store isHeld:@"alice" context:c]);
+    CHECK([f.store hasPendingOutgoingMessage:@"alice" context:c]);
+    CHECK([f.store markHomeConversationOpened:@"alice" context:c]);
+    CHECK(![f.store hasPendingOutgoingMessage:@"alice" context:c]);
+    CHECK(Observe(f, @"alice", c, f.now, 0, YES, YES));
+    CHECK(!Activity(f, @"alice", c, f.now, 0, YES));
+}
+
 static void PerConversationExpiryBoundaries(Fixture *f) {
     WCRAFAccountContext *c = [f keep:@"one"];
     [f keep:@"three"]; [f keep:@"five"]; [f keep:@"forever"];
@@ -1566,6 +1673,43 @@ static void LedgerBoundsPendingFailures(Fixture *f) {
     }
     CHECK(![ledger acknowledgeUsername:@"alice" context:c token:first localID:0 serverID:9 messageTime:f.now]);
     CHECK([ledger acknowledgeUsername:@"alice" context:c token:last localID:0 serverID:10 messageTime:f.now]);
+}
+
+static void LedgerRevokesAlreadyAcknowledgedTicket(Fixture *f) {
+    WCRAFOutgoingLedger *ledger = [WCRAFOutgoingLedger new];
+    WCRAFAccountContext *c = [f.store currentContext];
+    NSObject *token = [NSObject new];
+    WCRAFOutgoingTicket *ticket = [ledger stageUsername:@"alice" context:c token:token messageTime:f.now];
+    CHECK([ledger isCurrentTicket:ticket] && !ticket.acknowledged);
+    CHECK([ledger acknowledgeUsername:@"alice" context:c token:token localID:0 serverID:9 messageTime:f.now] == ticket);
+    CHECK([ledger isCurrentTicket:ticket] && ticket.acknowledged);
+    [ledger invalidateUsername:@"alice" context:c];
+    CHECK(![ledger isCurrentTicket:ticket]);
+    CHECK([ledger isCurrentTicket:[ledger stageUsername:@"alice" context:c token:token messageTime:f.now]]);
+}
+
+static void LedgerInvalidationIsScopedAfterAcknowledgment(Fixture *f) {
+    WCRAFOutgoingLedger *ledger = [WCRAFOutgoingLedger new];
+    WCRAFAccountContext *c = [f.store currentContext];
+    NSObject *token = [NSObject new];
+    WCRAFOutgoingTicket *ticket = [ledger stageUsername:@"bob" context:c token:token messageTime:f.now];
+    [ledger acknowledgeUsername:@"bob" context:c token:token localID:0 serverID:9 messageTime:f.now];
+    [ledger invalidateUsername:@"alice" context:c];
+    CHECK([ledger isCurrentTicket:ticket]);
+    f.account = @"account-B";
+    WCRAFAccountContext *b = [f.store currentContext];
+    [ledger stageUsername:@"bob" context:b token:token messageTime:f.now];
+    CHECK(![ledger isCurrentTicket:ticket]);
+}
+
+static void LedgerEvictionInvalidatesRetainedTicket(Fixture *f) {
+    WCRAFOutgoingLedger *ledger = [WCRAFOutgoingLedger new];
+    WCRAFAccountContext *c = [f.store currentContext];
+    WCRAFOutgoingTicket *first = [ledger stageUsername:@"alice" context:c token:[NSObject new] messageTime:f.now];
+    for (NSUInteger i = 0; i < 128; i++) {
+        [ledger stageUsername:@"alice" context:c token:[NSObject new] messageTime:f.now];
+    }
+    CHECK(![ledger isCurrentTicket:first]);
 }
 
 static void TwoActionsFitBeforeReturnThreshold(Fixture *f) {
@@ -2550,11 +2694,18 @@ int main(int argc, const char *argv[]) {
         TEST(OutgoingManualReturnAndNewSend), TEST(OutgoingRejectsStaleAndInvalid),
         TEST(OutgoingPreservesHold), TEST(OutgoingWriteFailureDoesNotInstall),
         TEST(OutgoingSwitchDuringWrite), TEST(PerConversationExpiryBoundaries),
+        TEST(ConfirmedSendKeepsAfterReadAndRestart), TEST(ConfirmedSendPreservesExpiryAndRenewsActivity),
+        TEST(ConfirmedDuplicateDoesNotRenewOrWrite), TEST(ConfirmedSendAllowsNewIntentAfterReturn),
+        TEST(ConfirmedSendRejectsInvalidAndOldAccount), TEST(ConfirmedSendWriteFailureDoesNotKeep),
+        TEST(ConfirmedSendSwitchDuringSaveDoesNotLeak), TEST(PendingAttemptDoesNotCreatePermanentHold),
+        TEST(NewerReadBeforeReceiptDoesNotCancelKeep),
         TEST(PerConversationExpiryPersistsAndIsolates), TEST(PerConversationSettingRevokesDetachedExpiry),
         TEST(PerConversationSettingsRejectInvalidAndFailedWrites), TEST(NewFieldsMalformedRemainUntouched),
         TEST(LedgerRequiresAcknowledgedLocalProvenance), TEST(LedgerMatchesClonedAcknowledgment),
         TEST(LedgerManualActionCancelsLateAck), TEST(LedgerAccountEpochIsolatesAcknowledgments),
         TEST(LedgerBoundsPendingFailures), TEST(TwoActionsFitBeforeReturnThreshold),
+        TEST(LedgerRevokesAlreadyAcknowledgedTicket), TEST(LedgerInvalidationIsScopedAfterAcknowledgment),
+        TEST(LedgerEvictionInvalidatesRetainedTicket),
         TEST(NativeNotifyReadsBooleanAndIntegerStates), TEST(NativeNotifyRejectsUnknownReadStates),
         TEST(NativeNotifyWritesIntegerReturnAndFlagWidths), TEST(NativeNotifyPreservesWideReturnValues),
         TEST(NativeNotifyRejectsUnsupportedSignaturesBeforeWrite), TEST(NativeNotifyRejectedCallDoesNotClaimSuccess),

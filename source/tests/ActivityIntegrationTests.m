@@ -14,6 +14,11 @@ static NSUInteger testLookups;
 static NSUInteger testAccountResolutions;
 static BOOL testSwitchDuringLookup;
 
+static void TestLocalNativeAdd(__unused id manager, __unused SEL selector,
+                               __unused id username, id wrap) {
+    [wrap setObject:@42 forKey:@"m_uiMesLocalID"];
+}
+
 static void ActivityCheck(BOOL condition, NSString *message) {
     activityChecks++;
     if (!condition) @throw [NSException exceptionWithName:@"ActivityIntegrationFailure"
@@ -268,15 +273,84 @@ NSUInteger WCRRunActivityIntegrationTests(UIWindow *window) {
     ActivityCheck(!WCRIsMessageActiveSession(outgoing, outgoing.m_nsUsrName, context), @"Opening rendered row clears outgoing visit latch");
     ActivityCheck(WCRIsMessageActiveSession(other, other.m_nsUsrName, context), @"Translated index cannot read another conversation");
 
-    // Sending a reply from that home-opened chat must not re-arm the visit latch.
+    // A successful reply from home now becomes Held, just like a group send.
     NSDictionary *wrap = @{@"m_n64MesSvrID": @0, @"m_nsFromUsr": testAccount,
         @"m_nsToUsr": outgoing.m_nsUsrName, @"m_uiCreateTime": @(outgoing.m_uLastTime)};
     WCRAFOutgoingTicket *ticket = WCRStageLocalSend(outgoing.m_nsUsrName, wrap);
-    ActivityCheck(ticket && [objc_getAssociatedObject(ticket, kWCROutgoingHomeVisitKey) boolValue], @"Capture send origin before async acknowledgment");
+    ActivityCheck(ticket != nil, @"Capture local send from home");
+    ActivityCheck(!WCRRecordOutgoingActivity(ticket, outgoing.m_uLastTime), @"Pending send cannot become Held");
+    ActivityCheck([WCROutgoingLedger() acknowledgeUsername:outgoing.m_nsUsrName context:context
+        token:wrap localID:0 serverID:1 messageTime:outgoing.m_uLastTime] == ticket, @"Confirm local send provenance");
     ActivityCheck(WCRRecordOutgoingActivity(ticket, outgoing.m_uLastTime), @"Record acknowledged home reply");
     WCRQueueNativeActivityEvent(outgoing.m_nsUsrName, context);
     DrainActivity();
-    ActivityCheck(!WCRIsMessageActiveSession(outgoing, outgoing.m_nsUsrName, context), @"Reply does not become implicit Keep");
+    ActivityCheck([WCRAFStore() isHeld:outgoing.m_nsUsrName context:context], @"Successful home reply becomes Keep");
+    ActivityCheck(![WCRAFStore() hasPendingOutgoingMessage:outgoing.m_nsUsrName context:context], @"Keep replaces temporary visit latch");
+    [manager ChangeSessionUnReadCount:outgoing.m_nsUsrName to:0];
+    DrainActivity();
+    ActivityCheck([WCRAFStore() isHeld:outgoing.m_nsUsrName context:context], @"Read cannot undo automatic Keep");
+
+    // Muted rooms stay muted, but local attempts remain visible for retry.
+    ActivitySession *mutedSend = NewActivitySession(@"muted-local-send", 0);
+    mutedSend.m_bShowUnReadAsRedDot = YES;
+    testChatName = mutedSend.m_nsUsrName;
+    NSDictionary *mutedWrap = @{@"m_n64MesSvrID": @0, @"m_nsFromUsr": testAccount,
+        @"m_nsToUsr": mutedSend.m_nsUsrName, @"m_uiCreateTime": @(mutedSend.m_uLastTime)};
+    ticket = WCRStageLocalSend(mutedSend.m_nsUsrName, mutedWrap);
+    ActivityCheck(WCRRecordPendingOutgoing(ticket), @"Record local pending attempt in muted room");
+    WCRQueueNativeActivityEvent(mutedSend.m_nsUsrName, context);
+    DrainActivity();
+    ActivityCheck(WCRIsMessageActiveSession(mutedSend, mutedSend.m_nsUsrName, context), @"Muted pending attempt stays findable");
+    ActivityCheck(![WCRAFStore() isHeld:mutedSend.m_nsUsrName context:context], @"Failed or pending attempt is temporary");
+    ActivityCheck([WCROutgoingLedger() acknowledgeUsername:mutedSend.m_nsUsrName context:context
+        token:mutedWrap localID:0 serverID:2 messageTime:mutedSend.m_uLastTime] == ticket, @"Acknowledge muted send");
+    ActivityCheck(WCRRecordOutgoingActivity(ticket, mutedSend.m_uLastTime), @"Muted send becomes Keep without notification write");
+    ActivityCheck(mutedSend.m_bShowUnReadAsRedDot && [WCRAFStore() isHeld:mutedSend.m_nsUsrName context:context], @"Keep preserves native mute flag");
+
+    // Manual return revokes even a receipt already taken out of the queue.
+    WCRInvalidateOutgoing(mutedSend.m_nsUsrName, context);
+    [WCRAFStore() setHeld:NO username:mutedSend.m_nsUsrName context:context];
+    ActivityCheck(!WCRRecordOutgoingActivity(ticket, mutedSend.m_uLastTime), @"Late receipt cannot undo manual return");
+    ActivityCheck(![WCRAFStore() isHeld:mutedSend.m_nsUsrName context:context], @"Manual return remains in effect");
+    ticket = WCRStageLocalSend(mutedSend.m_nsUsrName, mutedWrap);
+    [WCROutgoingLedger() acknowledgeUsername:mutedSend.m_nsUsrName context:context
+        token:mutedWrap localID:0 serverID:3 messageTime:mutedSend.m_uLastTime];
+    ActivityCheck(WCRRecordOutgoingActivity(ticket, mutedSend.m_uLastTime), @"New send after manual return can Keep again");
+
+    // Exercise the real AddMsg -> pending -> async acknowledgment path.
+    ActivitySession *queuedSend = NewActivitySession(@"queued-muted-local-send", 0);
+    queuedSend.m_bShowUnReadAsRedDot = YES;
+    testChatName = queuedSend.m_nsUsrName;
+    NSMutableDictionary *queuedWrap = [@{@"m_n64MesSvrID": @0, @"m_nsFromUsr": testAccount,
+        @"m_nsToUsr": queuedSend.m_nsUsrName, @"m_uiCreateTime": @(queuedSend.m_uLastTime)} mutableCopy];
+    void (*savedAdd)(id, SEL, id, id) = orig_addMsg;
+    orig_addMsg = TestLocalNativeAdd;
+    hook_addMsg(nil, @selector(description), queuedSend.m_nsUsrName, queuedWrap);
+    orig_addMsg = savedAdd;
+    DrainActivity();
+    ActivityCheck([WCRAFStore() hasPendingOutgoingMessage:queuedSend.m_nsUsrName context:context], @"Native local ID admits pending attempt");
+    ActivityCheck(![WCRAFStore() isHeld:queuedSend.m_nsUsrName context:context], @"No receipt means no persistent Keep");
+    queuedWrap[@"m_n64MesSvrID"] = @20;
+    WCRQueueSendAcknowledgment(queuedSend.m_nsUsrName, queuedWrap);
+    DrainActivity();
+    ActivityCheck([WCRAFStore() isHeld:queuedSend.m_nsUsrName context:context] && queuedSend.m_bShowUnReadAsRedDot,
+        @"Async receipt keeps conversation and preserves mute");
+    WCRInvalidateOutgoing(queuedSend.m_nsUsrName, context);
+    [WCRAFStore() setHeld:NO username:queuedSend.m_nsUsrName context:context];
+    WCRQueueSendAcknowledgment(queuedSend.m_nsUsrName, queuedWrap);
+    DrainActivity();
+    ActivityCheck(![WCRAFStore() isHeld:queuedSend.m_nsUsrName context:context], @"Duplicate receipt cannot undo return");
+
+    queuedWrap[@"m_n64MesSvrID"] = @0;
+    orig_addMsg = TestLocalNativeAdd;
+    hook_addMsg(nil, @selector(description), queuedSend.m_nsUsrName, queuedWrap);
+    orig_addMsg = savedAdd;
+    queuedWrap[@"m_n64MesSvrID"] = @21;
+    WCRQueueSendAcknowledgment(queuedSend.m_nsUsrName, queuedWrap);
+    WCRInvalidateOutgoing(queuedSend.m_nsUsrName, context);
+    [WCRAFStore() setHeld:NO username:queuedSend.m_nsUsrName context:context];
+    DrainActivity();
+    ActivityCheck(![WCRAFStore() isHeld:queuedSend.m_nsUsrName context:context], @"Queued receipt respects later manual return");
 
     testBypassAlias = YES;
     home.testSession = other;

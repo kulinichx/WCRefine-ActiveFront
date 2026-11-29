@@ -1,5 +1,5 @@
 // WCRefineGroup source repair, based on ActiveFront.RIGHT_v1_9_8.m.
-// WCRefine ActiveFront - v1.9.32 coalesced activity transactions.
+// WCRefine ActiveFront - v1.9.33 keep locally initiated conversations.
 // Friend/chat-room messages surface temporarily without changing membership.
 // Unread sessions stay visible until read or explicitly returned by a long swipe.
 // Read + home-visible returns immediately unless Held. No activity timers.
@@ -60,7 +60,6 @@ static WCRAFAccountContext *gWCRKnownHomeContext;
 static NSDictionary *gWCRPendingHomeVisit;
 static __weak UIViewController *gWCRHomeChatController;
 static NSDictionary *gWCRHomeChatVisit;
-static const void *kWCROutgoingHomeVisitKey = &kWCROutgoingHomeVisitKey;
 
 static const void *kWCRPanKey          = &kWCRPanKey;
 static const void *kWCRActionViewKey   = &kWCRActionViewKey;
@@ -85,7 +84,7 @@ static const void *kWCRPanConsumedKey = &kWCRPanConsumedKey;
 static NSHashTable<UITableViewCell *> *gWCRSwipeCells;
 
 
-static NSString * const kWCRAFVersion = @"1.9.32-source";
+static NSString * const kWCRAFVersion = @"1.9.33-source";
 static NSString * const kWCRHomeGroupsDidChangeNotification = @"WCRefineHomeGroupsDidChangeNotification";
 static const NSInteger kWCRAFDefaultHoldExpiryDays = 3;
 
@@ -1268,6 +1267,10 @@ static NSInteger WCREffectiveMuted(id native, NSString *username, WCRAFAccountCo
 
 static BOOL WCRSessionAllowsAutomaticActivity(id native, NSUInteger scope,
                                               NSString *username, WCRAFAccountContext *context) {
+    // A local attempt remains findable even in a muted room. This affects only
+    // projection; no contact notification flag is changed.
+    if ((scope == 1 || scope == 2) &&
+        [WCRAFStore() hasPendingOutgoingMessage:username context:context]) return YES;
     // These are the supplied host's own unread-policy/folded-session flags.
     // Do not fetch every room's contact or maintain a stale mute cache.
     return WCRAFAllowsAutomaticActivity(scope,
@@ -3335,24 +3338,23 @@ static WCRAFOutgoingTicket *WCRStageLocalSend(NSString *username, id wrap) {
     NSTimeInterval time = WCRMessageTime(wrap), now = NSDate.date.timeIntervalSince1970;
     if (time <= 0 || time > now || now - time > 60) return nil;
     if (![WCRAFStore() isCurrentContext:context]) return nil;
-    WCRAFOutgoingTicket *ticket = [WCROutgoingLedger() stageUsername:username
+    return [WCROutgoingLedger() stageUsername:username
         context:context token:wrap messageTime:time];
-    BOOL fromHome = gWCRHomeChatVisit[@"context"] == context &&
-        [gWCRHomeChatVisit[@"username"] isEqualToString:username] &&
-        gWCRHomeChatController.isViewLoaded && gWCRHomeChatController.view.window &&
-        [WCRChatUsernameForController(gWCRHomeChatController) isEqualToString:username];
-    if (ticket && fromHome) objc_setAssociatedObject(ticket, kWCROutgoingHomeVisitKey,
-        @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    return ticket;
 }
 
 static BOOL WCRRecordOutgoingActivity(WCRAFOutgoingTicket *ticket, NSTimeInterval time) {
-    if (!ticket || ![WCRAFStore() noteOutgoingMessage:ticket.username context:ticket.context
-        lastMessageTime:time]) return NO;
-    if ([objc_getAssociatedObject(ticket, kWCROutgoingHomeVisitKey) boolValue]) {
-        [WCRAFStore() markHomeConversationOpened:ticket.username context:ticket.context];
-    }
+    if (![WCROutgoingLedger() isCurrentTicket:ticket] || !ticket.acknowledged ||
+        ![WCRAFStore() confirmOutgoingMessage:ticket.username context:ticket.context
+            lastMessageTime:time]) return NO;
     return [WCRAFStore() isCurrentContext:ticket.context];
+}
+
+static BOOL WCRRecordPendingOutgoing(WCRAFOutgoingTicket *ticket) {
+    if (![WCROutgoingLedger() isCurrentTicket:ticket] ||
+        ![WCRAFStore() isCurrentContext:ticket.context] ||
+        [WCRAFStore() isHeld:ticket.username context:ticket.context]) return NO;
+    return [WCRAFStore() noteOutgoingMessage:ticket.username context:ticket.context
+        lastMessageTime:ticket.messageTime];
 }
 
 static void WCRQueueSendAcknowledgment(NSString *username, id wrap) {
@@ -3370,27 +3372,12 @@ static void WCRQueueSendAcknowledgment(NSString *username, id wrap) {
             token:wrap localID:localID serverID:serverID messageTime:time];
         if (!ticket || !WCRIsInCustomGroup(name)) return;
         @try {
-            id latest = [WCRDataProvider() fulfilledSessionForUsername:name fallback:nil];
-            NSString *canonicalName = nil;
-            if (!WCRConversationFromCandidate(latest, NULL, &canonicalName, NULL) ||
-                ![canonicalName isEqualToString:name] || ![WCRAFStore() isCurrentContext:context]) return;
-            WCRSetNativeMuted(name, NO, context, ^(BOOL success, NSString *failure) {
-                if (!success) {
-                    if (failure.length > 0) WCRReminderFailure(failure);
-                    return;
-                }
-                @try {
-                    if (!WCRIsInCustomGroup(name) || ![WCRAFStore() isCurrentContext:context]) return;
-                    id current = [WCRDataProvider() fulfilledSessionForUsername:name fallback:nil];
-                    NSString *currentName = nil;
-                    if (!WCRConversationFromCandidate(current, NULL, &currentName, NULL) ||
-                        ![currentName isEqualToString:name]) return;
-                    NSTimeInterval latestTime = MAX(ticket.messageTime, WCRSessionLastMessageTime(current));
-                    if (WCRRecordOutgoingActivity(ticket, latestTime)) {
-                        WCRRefreshHomeGlobal(@"active_front_outgoing_acknowledged", context);
-                    }
-                } @catch (__unused NSException *exception) { }
-            });
+            // The matched local receipt is sufficient. Session creation may
+            // lag behind it; do not lose the Keep while waiting for a row.
+            // The ledger is rechecked after the grouping host call above.
+            if (WCRRecordOutgoingActivity(ticket, ticket.messageTime)) {
+                WCRRefreshHomeGlobal(@"active_front_outgoing_acknowledged", context);
+            }
         } @catch (__unused NSException *exception) { }
     });
 }
@@ -3681,6 +3668,10 @@ static void hook_addMsg(id self, SEL cmd, id username, id wrap) {
     @try {
         if (ticket) {
             [WCROutgoingLedger() bindLocalID:WCRMessageID(wrap, @"m_uiMesLocalID") ticket:ticket];
+            if ((WCRMessageID(wrap, @"m_uiMesLocalID") || WCRMessageID(wrap, @"m_n64MesSvrID")) &&
+                WCRIsInCustomGroup(ticket.username) && WCRRecordPendingOutgoing(ticket)) {
+                WCRRefreshHomeGlobal(@"active_front_outgoing_pending", ticket.context);
+            }
             WCRQueueSendAcknowledgment(username, wrap);
         }
     } @catch (__unused NSException *exception) { }

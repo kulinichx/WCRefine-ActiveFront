@@ -63,6 +63,7 @@ typedef NS_ENUM(NSInteger, WCRAFNotifyOutcome) {
 @property(nonatomic, strong, readonly) WCRAFAccountContext *context;
 @property(nonatomic, copy, readonly) NSString *username;
 @property(nonatomic, assign, readonly) NSTimeInterval messageTime;
+@property(nonatomic, assign, readonly) BOOL acknowledged;
 @end
 
 // Accessed on the main queue. Acknowledgments require a staged local send.
@@ -74,6 +75,7 @@ typedef NS_ENUM(NSInteger, WCRAFNotifyOutcome) {
     context:(WCRAFAccountContext *)context token:(id)token localID:(uint64_t)localID
     serverID:(uint64_t)serverID messageTime:(NSTimeInterval)time;
 - (void)invalidateUsername:(NSString *)username context:(WCRAFAccountContext *)context;
+- (BOOL)isCurrentTicket:(nullable WCRAFOutgoingTicket *)ticket;
 @end
 
 // A threshold crossing belongs to the account/row/state captured at gesture begin.
@@ -119,9 +121,13 @@ FOUNDATION_EXPORT double WCRAFSwipeReturnThreshold(double rowWidth, double actio
 - (BOOL)isHeld:(NSString *)username context:(WCRAFAccountContext *)context;
 - (BOOL)hasAnyHeldForContext:(WCRAFAccountContext *)context;
 - (BOOL)setHeld:(BOOL)held username:(NSString *)username context:(WCRAFAccountContext *)context;
-// Called only for an acknowledged local send, never a historical/synced message.
+// Temporary visibility for a proven local send, including pending/failed sends.
 - (BOOL)noteOutgoingMessage:(NSString *)username context:(WCRAFAccountContext *)context
            lastMessageTime:(NSTimeInterval)lastMessageTime;
+- (BOOL)hasPendingOutgoingMessage:(NSString *)username context:(WCRAFAccountContext *)context;
+// Successful local sends enter Held atomically, preserving the chosen expiry.
+- (BOOL)confirmOutgoingMessage:(NSString *)username context:(WCRAFAccountContext *)context
+              lastMessageTime:(NSTimeInterval)lastMessageTime;
 - (BOOL)markHomeConversationOpened:(NSString *)username context:(WCRAFAccountContext *)context;
 // Initialize once per account; old conversations must not all reappear on upgrade.
 - (BOOL)enableMessageActivityForContext:(WCRAFAccountContext *)context;

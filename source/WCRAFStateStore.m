@@ -450,32 +450,52 @@ static BOOL WCRAFValidDays(id value, NSInteger *result) {
 @property(nonatomic, assign, readwrite) NSTimeInterval messageTime;
 @property(nonatomic, weak) id token;
 @property(nonatomic, assign) uint64_t localID;
+@property(nonatomic, assign, readwrite) BOOL acknowledged;
+@property(nonatomic, assign) BOOL valid;
 @end
 @implementation WCRAFOutgoingTicket
 @end
 
 @implementation WCRAFOutgoingLedger {
     NSMutableArray<WCRAFOutgoingTicket *> *_pendingSends;
+    NSHashTable<WCRAFOutgoingTicket *> *_liveTickets;
+    WCRAFAccountContext *_sendContext;
 }
 - (instancetype)init {
     self = [super init];
-    if (self) _pendingSends = [NSMutableArray array];
+    if (self) {
+        _pendingSends = [NSMutableArray array];
+        _liveTickets = [NSHashTable weakObjectsHashTable];
+    }
     return self;
 }
 - (WCRAFOutgoingTicket *)stageUsername:(NSString *)username
     context:(WCRAFAccountContext *)context token:(id)token messageTime:(NSTimeInterval)time {
     if (username.length == 0 || !context || !token || !isfinite(time) || time <= 0) return nil;
+    if (_sendContext != context) {
+        _sendContext = context;
+        [_pendingSends removeAllObjects];
+        for (WCRAFOutgoingTicket *old in _liveTickets) old.valid = NO;
+        [_liveTickets removeAllObjects];
+    }
     NSIndexSet *obsolete = [_pendingSends indexesOfObjectsPassingTest:
         ^BOOL(WCRAFOutgoingTicket *entry, __unused NSUInteger index, __unused BOOL *stop) {
-            return entry.context != context || entry.token == token;
+            BOOL obsolete = entry.context != context || entry.token == token;
+            if (obsolete) entry.valid = NO;
+            return obsolete;
         }];
     [_pendingSends removeObjectsAtIndexes:obsolete];
-    if (_pendingSends.count >= 128) [_pendingSends removeObjectAtIndex:0];
+    if (_pendingSends.count >= 128) {
+        _pendingSends.firstObject.valid = NO;
+        [_pendingSends removeObjectAtIndex:0];
+    }
     WCRAFOutgoingTicket *ticket = [WCRAFOutgoingTicket new];
     ticket.username = username;
     ticket.context = context;
     ticket.token = token;
     ticket.messageTime = time;
+    ticket.valid = YES;
+    [_liveTickets addObject:ticket];
     [_pendingSends addObject:ticket];
     return ticket;
 }
@@ -491,17 +511,26 @@ static BOOL WCRAFValidDays(id value, NSInteger *result) {
             ticket.messageTime != time) continue;
         if ((token && ticket.token == token) || (localID != 0 && ticket.localID == localID)) {
             [_pendingSends removeObject:ticket];
+            ticket.acknowledged = YES;
             return ticket;
         }
     }
     return nil;
 }
 - (void)invalidateUsername:(NSString *)username context:(WCRAFAccountContext *)context {
+    if (_sendContext != context || username.length == 0) return;
+    // Revokes even a ticket already removed from the queue by acknowledgment.
+    for (WCRAFOutgoingTicket *ticket in _liveTickets) {
+        if ([ticket.username isEqualToString:username]) ticket.valid = NO;
+    }
     NSIndexSet *obsolete = [_pendingSends indexesOfObjectsPassingTest:
         ^BOOL(WCRAFOutgoingTicket *entry, __unused NSUInteger index, __unused BOOL *stop) {
             return entry.context != context || [entry.username isEqualToString:username];
         }];
     [_pendingSends removeObjectsAtIndexes:obsolete];
+}
+- (BOOL)isCurrentTicket:(WCRAFOutgoingTicket *)ticket {
+    return ticket && ticket.valid && ticket.context == _sendContext;
 }
 @end
 
@@ -1135,6 +1164,42 @@ double WCRAFSwipeReturnThreshold(double rowWidth, double actionWidth) {
         activity[username] = entry;
         [returned removeObjectForKey:username];
         return [self saveHeld:_held since:_since days:_days
+            activitySince:_activitySince > 0 ? _activitySince : floor(now)
+            returned:returned activity:activity context:context];
+    }
+}
+
+- (BOOL)hasPendingOutgoingMessage:(NSString *)username context:(WCRAFAccountContext *)context {
+    @synchronized (self) {
+        return username.length > 0 && [self isCurrentContext:context] &&
+            ![_held containsObject:username] && [_activity[username][@"awaitingVisit"] boolValue];
+    }
+}
+
+- (BOOL)confirmOutgoingMessage:(NSString *)username context:(WCRAFAccountContext *)context
+              lastMessageTime:(NSTimeInterval)lastMessageTime {
+    @synchronized (self) {
+        if (_saving || username.length == 0 || ![self isCurrentContext:context]) return NO;
+        NSTimeInterval now = [self readClock];
+        if (now <= 0 || !isfinite(lastMessageTime) || lastMessageTime <= 0 ||
+            lastMessageTime > now) return NO;
+        // A later incoming message/read is not a cancellation of the local
+        // send. Explicit cancellation is checked with the runtime ticket.
+        // Anchor to the message, not its delayed receipt. Duplicate receipts
+        // neither extend the expiry nor write the same account record again.
+        NSTimeInterval since = MAX([_since[username] doubleValue], lastMessageTime);
+        if ([_held containsObject:username] && [_since[username] doubleValue] == since &&
+            !_activity[username] && !_returned[username]) return YES;
+        NSMutableSet *held = [_held mutableCopy];
+        NSMutableDictionary *times = [_since mutableCopy];
+        NSMutableDictionary *returned = [_returned mutableCopy];
+        NSMutableDictionary *activity = [_activity mutableCopy];
+        [held addObject:username];
+        times[username] = @(since);
+        [returned removeObjectForKey:username];
+        [activity removeObjectForKey:username];
+        [self cancelExpiry:username context:context];
+        return [self saveHeld:held since:times days:_days
             activitySince:_activitySince > 0 ? _activitySince : floor(now)
             returned:returned activity:activity context:context];
     }
